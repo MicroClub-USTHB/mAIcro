@@ -19,7 +19,14 @@ def _get_cursor_id(channel_id: str) -> str:
 
 
 def get_last_ingested_message_id(channel_id: str) -> Optional[str]:
-    """Get the last ingested message ID from Qdrant Cloud."""
+    """Get the channel's ingestion cursor from Qdrant.
+
+    Returns None only when there really is no cursor (no point, or no collection).
+    Any other failure is raised: treating a failed read as "no cursor" would make
+    callers think the channel was never ingested.
+    """
+    from core.ingestion import _is_missing_collection_exception
+
     client = get_qdrant_client()
     point_id = _get_cursor_id(channel_id)
 
@@ -30,11 +37,12 @@ def get_last_ingested_message_id(channel_id: str) -> Optional[str]:
             with_payload=True,
             with_vectors=False,
         )
-        if results:
-            return results[0].payload.get("message_id")
-    except Exception as e:
-        logger.debug(f"[state] Failed to retrieve cursor for {channel_id}: {e}")
-
+    except Exception as exc:
+        if _is_missing_collection_exception(exc):
+            return None
+        raise
+    if results:
+        return results[0].payload.get("message_id")
     return None
 
 
