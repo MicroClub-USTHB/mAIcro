@@ -30,16 +30,18 @@ VALID_MESSAGE = {
 
 
 # ---------------------------------------------------------------------------
-# handle_message_create — channel filtering
+# handle_message_create — triggers a channel sync, never writes the cursor
 # ---------------------------------------------------------------------------
 
 
 def test_handle_message_create_ignores_wrong_channel(monkeypatch):
-    """Messages in unwatched channels must not trigger ingestion."""
-    called = []
-    monkeypatch.setattr(
-        discord_listener, "ingest_documents", lambda docs: called.append(docs) or 0
-    )
+    """Messages in unwatched channels must not trigger a sync."""
+    synced = []
+
+    async def fake_request_sync(channel_id):
+        synced.append(channel_id)
+
+    monkeypatch.setattr(discord_listener, "request_sync", fake_request_sync)
 
     asyncio.run(
         discord_listener.handle_message_create(
@@ -48,81 +50,21 @@ def test_handle_message_create_ignores_wrong_channel(monkeypatch):
         )
     )
 
-    assert called == [], "ingest_documents should not be called for unwatched channels"
+    assert synced == []
 
 
-def test_handle_message_create_ingests_and_updates_state(monkeypatch):
-    """Valid message in a watched channel must be ingested and state updated."""
-    ingested = []
-    state_updates = []
+def test_handle_message_create_requests_channel_sync(monkeypatch):
+    """A message in a watched channel syncs that channel from its cursor."""
+    synced = []
 
-    monkeypatch.setattr(
-        discord_listener,
-        "ingest_documents",
-        lambda docs: ingested.extend(docs) or len(docs),
-    )
-    monkeypatch.setattr(
-        discord_listener,
-        "update_last_ingested_message_id",
-        lambda channel_id, msg_id: state_updates.append((channel_id, msg_id)),
-    )
+    async def fake_request_sync(channel_id):
+        synced.append(channel_id)
+
+    monkeypatch.setattr(discord_listener, "request_sync", fake_request_sync)
 
     asyncio.run(discord_listener.handle_message_create(VALID_MESSAGE, WATCHED))
 
-    assert len(ingested) == 1
-    assert ingested[0].page_content == "[alice] New sprint kick-off tomorrow at 10am"
-    assert state_updates == [("111111111111111111", "999")]
-
-
-def test_handle_message_create_skips_blank_content(monkeypatch):
-    """Empty message content must not produce any documents or state updates."""
-    ingested = []
-    state_updates = []
-
-    monkeypatch.setattr(
-        discord_listener,
-        "ingest_documents",
-        lambda docs: ingested.extend(docs) or len(docs),
-    )
-    monkeypatch.setattr(
-        discord_listener,
-        "update_last_ingested_message_id",
-        lambda channel_id, msg_id: state_updates.append((channel_id, msg_id)),
-    )
-
-    asyncio.run(
-        discord_listener.handle_message_create(
-            {**VALID_MESSAGE, "content": "   "},
-            WATCHED,
-        )
-    )
-
-    assert ingested == []
-    assert state_updates == []
-
-
-def test_handle_message_create_handles_ingestion_error(monkeypatch, caplog):
-    """Ingestion failures must not update cursor and should log the error."""
-    import logging
-
-    state_updates = []
-
-    def fake_ingest(docs):
-        raise RuntimeError("Qdrant connection timeout")
-
-    def fake_update_cursor(channel_id, msg_id):
-        state_updates.append((channel_id, msg_id))
-
-    monkeypatch.setattr(discord_listener, "ingest_documents", fake_ingest)
-    monkeypatch.setattr(
-        discord_listener, "update_last_ingested_message_id", fake_update_cursor
-    )
-
-    with caplog.at_level(logging.ERROR, logger="core.discord_listener"):
-        asyncio.run(discord_listener.handle_message_create(VALID_MESSAGE, WATCHED))
-
-    assert state_updates == [], "Cursor must not be updated on ingestion failure"
-    assert any("failed to ingest" in r.message for r in caplog.records)
+    assert synced == ["111111111111111111"]
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +125,7 @@ def test_run_discord_listener_returns_early_without_channels(caplog):
 
 
 # ---------------------------------------------------------------------------
-# handle_message_delete — cursor handling
+# handle_message_delete
 # ---------------------------------------------------------------------------
 
 
@@ -196,9 +138,6 @@ def test_handle_message_delete_removes_point(monkeypatch):
         return 1
 
     monkeypatch.setattr(discord_listener, "delete_message_from_store", fake_delete)
-    monkeypatch.setattr(
-        discord_listener, "get_last_ingested_message_id", lambda ch: None
-    )
 
     asyncio.run(
         discord_listener.handle_message_delete(
@@ -227,77 +166,5 @@ def test_handle_message_delete_ignores_wrong_channel(monkeypatch):
     assert called == []
 
 
-def test_handle_message_delete_updates_cursor_when_deleted_message_was_cursor(
-    monkeypatch,
-):
-    """When the deleted message was the cursor, cursor must advance to most recent."""
-    deleted = []
-    cursor_updates = []
-    fetched_messages = []
-
-    def fake_delete(channel_id, message_id):
-        deleted.append((channel_id, message_id))
-        return 1
-
-    def fake_get_cursor(channel_id):
-        return "999"  # The message being deleted is the cursor
-
-    def fake_update_cursor(channel_id, msg_id):
-        cursor_updates.append((channel_id, msg_id))
-
-    async def fake_fetch(bot_token, channel_id, limit):
-        fetched_messages.append((bot_token, channel_id, limit))
-        return [{"id": "1000", "content": "newest message"}]
-
-    monkeypatch.setattr(discord_listener, "delete_message_from_store", fake_delete)
-    monkeypatch.setattr(discord_listener, "get_last_ingested_message_id", fake_get_cursor)
-    monkeypatch.setattr(
-        discord_listener, "update_last_ingested_message_id", fake_update_cursor
-    )
-    monkeypatch.setattr(discord_listener, "fetch_channel_messages", fake_fetch)
-    monkeypatch.setattr(discord_listener.settings, "DISCORD_BOT_TOKEN", "fake-token")
-
-    asyncio.run(
-        discord_listener.handle_message_delete(
-            {"channel_id": "111111111111111111", "id": "999"},
-            WATCHED,
-        )
-    )
-
-    assert deleted == [("111111111111111111", "999")]
-    assert cursor_updates == [("111111111111111111", "1000")]
-    assert fetched_messages == [("fake-token", "111111111111111111", 1)]
-
-
-def test_handle_message_delete_does_not_update_cursor_when_not_cursor(
-    monkeypatch,
-):
-    """When the deleted message was NOT the cursor, cursor must not change."""
-    deleted = []
-    cursor_updates = []
-
-    def fake_delete(channel_id, message_id):
-        deleted.append((channel_id, message_id))
-        return 1
-
-    def fake_get_cursor(channel_id):
-        return "888"  # Different from the message being deleted
-
-    def fake_update_cursor(channel_id, msg_id):
-        cursor_updates.append((channel_id, msg_id))
-
-    monkeypatch.setattr(discord_listener, "delete_message_from_store", fake_delete)
-    monkeypatch.setattr(discord_listener, "get_last_ingested_message_id", fake_get_cursor)
-    monkeypatch.setattr(
-        discord_listener, "update_last_ingested_message_id", fake_update_cursor
-    )
-
-    asyncio.run(
-        discord_listener.handle_message_delete(
-            {"channel_id": "111111111111111111", "id": "999"},
-            WATCHED,
-        )
-    )
-
-    assert deleted == [("111111111111111111", "999")]
-    assert cursor_updates == []
+# Deleting the cursor message, and every other cursor case, is covered in
+# test_cursor_invariant.py.

@@ -9,7 +9,6 @@ from core.discord_fetcher import fetch_channel_messages, fetch_message_by_id
 from core.state import (
     get_last_ingested_message_id,
     ensure_channel_in_state,
-    update_last_ingested_message_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -33,6 +32,7 @@ async def run_startup_audit(
         _bootstrap_collection,
         _docs_from_discord_messages,
         delete_message_from_store,
+        ingest_documents,
         update_message_in_store,
         get_qdrant_client,
     )
@@ -47,6 +47,7 @@ async def run_startup_audit(
 
         deleted = 0
         updated = 0
+        backfilled = 0
         errors_list: list[str] = []
 
         try:
@@ -70,79 +71,58 @@ async def run_startup_audit(
                 message_id=last_message_id,
             )
 
+            # A deleted cursor message is fine: the cursor stays, because
+            # `after=<deleted id>` still works. Moving it to the newest message
+            # here would skip everything posted while the bot was offline.
             if cursor_msg is None:
                 logger.info(
-                    "[audit] Channel %s: cursor message %s was deleted, searching for new cursor",
+                    "[audit] Channel %s: cursor message %s was deleted; keeping cursor",
                     channel_id,
                     last_message_id,
                 )
-                recent_messages: list[dict] = await fetch_channel_messages(
-                    bot_token=settings.DISCORD_BOT_TOKEN,
-                    channel_id=channel_id,
-                    limit=1,
-                )
-                if recent_messages:
-                    new_cursor = recent_messages[0]["id"]
-                    logger.info(
-                        "[audit] Channel %s: updating cursor from %s to %s",
-                        channel_id,
-                        last_message_id,
-                        new_cursor,
+
+            cursor_id_str = str(last_message_id)
+            cursor_content = ""
+
+            if cursor_msg is not None:
+                # Get the stored content for cursor from Qdrant
+                cursor_stored_content = ""
+                try:
+                    client = get_qdrant_client()
+                    search_result = client.scroll(
+                        collection_name=settings.COLLECTION_NAME,
+                        scroll_filter=qdrant_models.Filter(
+                            must=[
+                                qdrant_models.FieldCondition(
+                                    key="metadata.message_id",
+                                    match=qdrant_models.MatchValue(value=cursor_id_str),
+                                ),
+                            ]
+                        ),
+                        limit=1,
+                        with_payload=True,
+                        with_vectors=False,
                     )
-                    update_last_ingested_message_id(channel_id, new_cursor)
-                    last_message_id = new_cursor
-                    cursor_msg = recent_messages[0]
-                else:
+                    cursor_points, _ = search_result
+                    if cursor_points:
+                        cursor_stored_content = (
+                            cursor_points[0].payload.get("page_content") or ""
+                        ).strip()
+                except Exception as e:
                     logger.warning(
-                        "[audit] Channel %s: no messages found in channel at all",
-                        channel_id,
+                        f"[audit] Failed to get cursor content from Qdrant: {e}"
                     )
-                    summary[channel_id] = {
-                        "deleted": 0,
-                        "updated": 0,
-                        "skipped": "channel_empty",
-                    }
-                    continue
 
-            # Check if cursor message was edited - get stored content from Qdrant
-            cursor_id_str = str(cursor_msg["id"])
+                cursor_docs = _docs_from_discord_messages([cursor_msg], channel_id)
+                cursor_content = cursor_docs[0].page_content if cursor_docs else ""
 
-            # Get the stored content for cursor from Qdrant
-            cursor_stored_content = ""
-            try:
-                client = get_qdrant_client()
-                search_result = client.scroll(
-                    collection_name=settings.COLLECTION_NAME,
-                    scroll_filter=qdrant_models.Filter(
-                        must=[
-                            qdrant_models.FieldCondition(
-                                key="metadata.message_id",
-                                match=qdrant_models.MatchValue(value=cursor_id_str),
-                            ),
-                        ]
-                    ),
-                    limit=1,
-                    with_payload=True,
-                    with_vectors=False,
-                )
-                cursor_points, _ = search_result
-                if cursor_points:
-                    cursor_stored_content = (
-                        cursor_points[0].payload.get("page_content") or ""
-                    ).strip()
-            except Exception as e:
-                logger.warning(f"[audit] Failed to get cursor content from Qdrant: {e}")
-
-            cursor_docs = _docs_from_discord_messages([cursor_msg], channel_id)
-            cursor_content = cursor_docs[0].page_content if cursor_docs else ""
-
-            if cursor_stored_content and cursor_content != cursor_stored_content:
-                logger.info(
-                    "[audit] Cursor message %s was edited, updating in Qdrant",
-                    cursor_id_str,
-                )
-                update_message_in_store(cursor_msg, channel_id)
-                updated += 1
+                if cursor_stored_content and cursor_content != cursor_stored_content:
+                    logger.info(
+                        "[audit] Cursor message %s was edited, updating in Qdrant",
+                        cursor_id_str,
+                    )
+                    update_message_in_store(cursor_msg, channel_id)
+                    updated += 1
 
             recent: list[dict] = await fetch_channel_messages(
                 bot_token=settings.DISCORD_BOT_TOKEN,
@@ -153,8 +133,9 @@ async def run_startup_audit(
 
             discord_index: dict[str, str] = {}
             recent_lookup: dict[str, dict] = {}
-            cursor_id_str = str(cursor_msg["id"])
-            discord_index[cursor_id_str] = cursor_content
+            if cursor_msg is not None:
+                discord_index[cursor_id_str] = cursor_content
+                recent_lookup[cursor_id_str] = cursor_msg
 
             for msg in recent:
                 docs = _docs_from_discord_messages([msg], channel_id)
@@ -213,6 +194,7 @@ async def run_startup_audit(
                     ),
                 ],
             )
+            present_ids: set[str] = set()
             offset = None
             while True:
                 scroll_result = client.scroll(
@@ -271,16 +253,14 @@ async def run_startup_audit(
                                 msg_id_str,
                             )
                         continue
+                    present_ids.add(msg_id_str)
                     logger.debug(
                         "[audit] Verified message_id=%s exists in both Discord and Qdrant",
                         msg_id_str,
                     )
                     current_content = discord_index.get(msg_id_str, "")
                     if stored_content != current_content:
-                        if msg_id_str == cursor_id_str:
-                            msg_dict = cursor_msg
-                        else:
-                            msg_dict = recent_lookup.get(msg_id_str)
+                        msg_dict = recent_lookup.get(msg_id_str)
                         if msg_dict:
                             update_message_in_store(msg_dict, channel_id)
                             updated += 1
@@ -294,11 +274,30 @@ async def run_startup_audit(
                     break
                 offset = next_offset
 
+            # Backfill: messages at or before the cursor that are in Discord but
+            # missing from Qdrant. Under the cursor rule this should not happen;
+            # it repairs losses from older code or anything unforeseen.
+            missing = [
+                recent_lookup[msg_id_str]
+                for msg_id_str, content in discord_index.items()
+                if content and msg_id_str not in present_ids
+            ]
+            if missing:
+                docs = _docs_from_discord_messages(missing, channel_id)
+                backfilled = ingest_documents(docs)
+                logger.warning(
+                    "[audit] Channel %s: backfilled %d message(s) missing from Qdrant: %s",
+                    channel_id,
+                    backfilled,
+                    [m["id"] for m in missing],
+                )
+
             logger.info(
-                "[audit] Channel %s audit complete: deleted=%d, updated=%d",
+                "[audit] Channel %s audit complete: deleted=%d, updated=%d, backfilled=%d",
                 channel_id,
                 deleted,
                 updated,
+                backfilled,
             )
 
         except Exception as exc:
@@ -310,6 +309,7 @@ async def run_startup_audit(
         summary[channel_id] = {
             "deleted": deleted,
             "updated": updated,
+            "backfilled": backfilled,
             "errors": errors_list,
         }
         logger.info(

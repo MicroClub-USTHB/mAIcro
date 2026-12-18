@@ -2,6 +2,7 @@ import asyncio
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from langchain_core.documents import Document
 from qdrant_client.http.exceptions import UnexpectedResponse
 
@@ -250,35 +251,30 @@ def test_ingest_from_discord_collects_successes_and_permission_errors(monkeypatc
     monkeypatch.setattr(
         ingestion, "get_last_ingested_message_id", lambda channel_id: None
     )
+    cursor_updates = []
     monkeypatch.setattr(
-        ingestion, "update_last_ingested_message_id", lambda channel_id, msg_id: None
+        ingestion,
+        "update_last_ingested_message_id",
+        lambda channel_id, msg_id: cursor_updates.append((channel_id, msg_id)),
     )
 
-    async def fake_fetch_channel_messages(
-        bot_token: str,
-        channel_id: str,
-        limit=None,
-        after=None,
-    ):
+    async def fake_fetch_messages_page(bot_token, channel_id, after, limit=None):
         assert bot_token == "discord-token"
-        assert limit is None  # bootstrap always passes limit=None now
-        assert after is None  # no cursor on first run
+        assert after == "0"  # no cursor: start from the beginning of the channel
         if channel_id == "denied":
             raise DiscordFetchError(
                 channel_id=channel_id, status_code=403, message="forbidden"
             )
         return [
             {
-                "id": "m1",
+                "id": "11",
                 "content": "Shipping update",
                 "author": {"username": "bob"},
                 "timestamp": "2026-03-10T09:00:00+00:00",
             }
         ]
 
-    monkeypatch.setattr(
-        ingestion, "fetch_channel_messages", fake_fetch_channel_messages
-    )
+    monkeypatch.setattr(ingestion, "fetch_messages_page", fake_fetch_messages_page)
     monkeypatch.setattr(ingestion, "ingest_documents", lambda docs: len(docs))
 
     result = asyncio.run(ingestion.ingest_from_discord())
@@ -286,3 +282,101 @@ def test_ingest_from_discord_collects_successes_and_permission_errors(monkeypatc
     assert result["channels"] == {"open": 1}
     assert "Missing access to channel" in result["errors"]["denied"]
     assert result["total_documents"] == 1
+    assert cursor_updates == [("open", "11")]
+
+
+def test_docs_from_discord_messages_keeps_embed_only_messages():
+    docs = ingestion._docs_from_discord_messages(
+        [
+            {
+                "id": "7",
+                "content": "",
+                "author": {"username": "bot"},
+                "embeds": [{"title": "Event", "description": "Friday"}],
+            }
+        ],
+        channel_id="c",
+    )
+    assert [d.page_content for d in docs] == ["[bot]\nEvent\nFriday"]
+
+
+def _qdrant_404():
+    return UnexpectedResponse(
+        status_code=404,
+        reason_phrase="Not Found",
+        content=b'{"status":{"error":"Not found: Collection `microclub_knowledge` doesn\'t exist!"}}',
+        headers=httpx.Headers(),
+    )
+
+
+def test_cursor_read_raises_on_qdrant_error_instead_of_returning_none(monkeypatch):
+    from core import state
+
+    class FlakyClient:
+        def retrieve(self, **_):
+            raise ConnectionError("qdrant timeout")
+
+    monkeypatch.setattr(state, "get_qdrant_client", lambda: FlakyClient())
+    with pytest.raises(ConnectionError):
+        state.get_last_ingested_message_id("c")
+
+
+def test_cursor_read_returns_none_when_collection_missing(monkeypatch):
+    from core import state
+
+    class EmptyClient:
+        def retrieve(self, **_):
+            raise _qdrant_404()
+
+    monkeypatch.setattr(ingestion.settings, "COLLECTION_NAME", "microclub_knowledge")
+    monkeypatch.setattr(state, "get_qdrant_client", lambda: EmptyClient())
+    assert state.get_last_ingested_message_id("c") is None
+
+
+MSG = {"id": "42", "content": "new text", "author": {"username": "a"}, "embeds": []}
+
+
+def test_update_writes_new_version_before_removing_old(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        ingestion,
+        "ingest_documents",
+        lambda docs, filter_duplicates, ids: calls.append(("write", ids)) or 1,
+    )
+    monkeypatch.setattr(
+        ingestion,
+        "_delete_other_points",
+        lambda ch, mid, keep_point_id: calls.append(("delete_others", keep_point_id)),
+    )
+
+    assert ingestion.update_message_in_store(MSG, "c") == 1
+    pid = ingestion.message_point_id("c", "42")
+    assert calls == [("write", [pid]), ("delete_others", pid)]
+
+
+def test_update_keeps_old_version_when_write_fails(monkeypatch):
+    deletes = []
+
+    def failing_write(*_a, **_k):
+        raise RuntimeError("embedding API down")
+
+    monkeypatch.setattr(ingestion, "ingest_documents", failing_write)
+    monkeypatch.setattr(
+        ingestion, "_delete_other_points", lambda *a, **k: deletes.append(a)
+    )
+    monkeypatch.setattr(
+        ingestion, "delete_message_from_store", lambda *a: deletes.append(a)
+    )
+
+    with pytest.raises(RuntimeError):
+        ingestion.update_message_in_store(MSG, "c")
+    assert deletes == []
+
+
+def test_update_to_empty_text_deletes_message(monkeypatch):
+    deletes = []
+    monkeypatch.setattr(
+        ingestion, "delete_message_from_store", lambda ch, mid: deletes.append(mid) or 1
+    )
+    assert ingestion.update_message_in_store({**MSG, "content": ""}, "c") == 0
+    assert deletes == ["42"]

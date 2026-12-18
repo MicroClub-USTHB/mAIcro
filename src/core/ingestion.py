@@ -6,16 +6,53 @@ Supports one source:
   1. Discord messages (from the discord_fetcher)
 
 For startup audit (offline edit/delete reconciliation), see `core.audit`.
+
+Ingestion cursor: the no-loss rule
+----------------------------------
+Each watched channel has a cursor C (a Discord snowflake, kept in Qdrant by
+`core.state`). Discord snowflakes are integers that grow with creation time, and
+`GET /messages?after=X` returns the oldest messages with ID > X for any X, even a
+deleted message's ID or "0". The rule:
+
+    INVARIANT: every message in the channel with ID <= C that has indexable text
+    has a point in Qdrant (unless it was later deleted or edited to empty).
+
+It holds because of how C is allowed to change:
+
+1. Only `_sync_channel_locked` writes C, and only while holding the channel's lock,
+   so no two writers race and nothing else can move C.
+2. It fetches one page after C: all messages in (C, M], M being the page's newest
+   ID. That page has no gaps, because Discord returns the oldest IDs after C.
+3. It stores the page (`ingest_documents`) and moves C to M only after the store
+   succeeds. If anything fails, C stays where it was and the next sync re-fetches
+   the same page; duplicate checks make that retry safe.
+4. C never needs to point at an existing message. Deleting the message at C leaves
+   C alone: `after=C` still works, so deletes never move the cursor.
+5. Live gateway events only *trigger* a sync (`request_sync`); they never write C,
+   so a missed or failed event cannot open a gap behind the cursor.
+
+Everything that would otherwise be lost is still above C and is picked up by the
+next sync (the next message, a gateway reconnect, the startup catch-up, or
+`POST /ingest/discord`). `core.audit` also backfills any message in its window
+that is missing from Qdrant, to repair losses from before this rule existed.
 """
 
+import asyncio
 import logging
+import uuid
+import dataclasses
 
 from langchain_core.documents import Document
 from qdrant_client.http import models as qdrant_models
 from qdrant_client.http.exceptions import UnexpectedResponse
 
 from core.config import settings
-from core.discord_fetcher import DiscordFetchError, fetch_channel_messages
+from core.discord_fetcher import (
+    PAGE_SIZE,
+    DiscordFetchError,
+    fetch_messages_page,
+    snowflake_int,
+)
 from core.llm_provider import get_embeddings
 from core.state import get_last_ingested_message_id, update_last_ingested_message_id
 from core.vector_store import get_qdrant_client, get_vector_store
@@ -114,20 +151,24 @@ def _docs_from_discord_messages(
     docs: list[Document] = []
     for msg in messages:
         content = (msg.get("content") or "").strip()
-        if not content:
+        embed_lines = []
+        for embed in msg.get("embeds") or []:
+            if embed.get("title"):
+                embed_lines.append(embed["title"])
+            if embed.get("description"):
+                embed_lines.append(embed["description"])
+        # Embed-only messages (bot and webhook announcements) carry their text in
+        # embeds; skipping them would drop that text for good once the cursor passes.
+        if not content and not embed_lines:
             continue
 
-        author = msg.get("author", {})
+        author = msg.get("author") or {}
         author_name = author.get("username", "unknown")
         timestamp = msg.get("timestamp", "")
 
-        page_content = f"[{author_name}] {content}"
-
-        for embed in msg.get("embeds", []):
-            if embed.get("title"):
-                page_content += f"\n{embed['title']}"
-            if embed.get("description"):
-                page_content += f"\n{embed['description']}"
+        page_content = f"[{author_name}] {content}".rstrip()
+        for line in embed_lines:
+            page_content += f"\n{line}"
 
         metadata = {
             "source": "discord",
@@ -185,7 +226,11 @@ def _ensure_collection_exists(vector_size: int) -> None:
         logger.warning(f"Full-text index creation for page_content: {e}")
 
 
-def ingest_documents(documents: list[Document], filter_duplicates: bool = True) -> int:
+def ingest_documents(
+    documents: list[Document],
+    filter_duplicates: bool = True,
+    ids: list[str] | None = None,
+) -> int:
     """
     Push a list of LangChain Documents into the Qdrant vector store.
     Returns the number of documents ingested.
@@ -193,9 +238,19 @@ def ingest_documents(documents: list[Document], filter_duplicates: bool = True) 
     Args:
         documents: List of LangChain Documents to ingest.
         filter_duplicates: If True, skip documents that already exist based on message_id.
+        ids: Optional point IDs, one per document. Needs filter_duplicates=False,
+            since filtering would misalign IDs and documents.
     """
     if not documents:
         return 0
+    if ids is not None and (filter_duplicates or len(ids) != len(documents)):
+        raise ValueError("ids needs filter_duplicates=False and one id per document")
+
+    def _add(store) -> None:
+        if ids is None:
+            store.add_documents(documents)
+        else:
+            store.add_documents(documents, ids=ids)
 
     # Ensure collection exists with proper indexes before filtering/ingesting
     # This handles the case where collection was created by LangChain without indexes
@@ -208,8 +263,7 @@ def ingest_documents(documents: list[Document], filter_duplicates: bool = True) 
             return 0
 
     try:
-        vector_store = get_vector_store()
-        vector_store.add_documents(documents)
+        _add(get_vector_store())
     except UnexpectedResponse as exc:
         if exc.status_code == 401:
             raise ValueError(
@@ -219,16 +273,14 @@ def ingest_documents(documents: list[Document], filter_duplicates: bool = True) 
             exc.content.decode("utf-8", errors="ignore")
         ):
             _bootstrap_collection()
-            vector_store = get_vector_store()
-            vector_store.add_documents(documents)
+            _add(get_vector_store())
         else:
             raise
     except Exception as exc:
         # First-run behavior: create the collection automatically if missing.
         if _is_missing_collection_error(str(exc)):
             _bootstrap_collection()
-            vector_store = get_vector_store()
-            vector_store.add_documents(documents)
+            _add(get_vector_store())
         else:
             raise
     return len(documents)
@@ -348,21 +400,172 @@ def delete_message_from_store(channel_id: str, message_id: str) -> int:
     return n
 
 
+MESSAGE_POINT_NAMESPACE = uuid.UUID("3f1c2b8e-7d4a-5e6f-9a0b-1c2d3e4f5a6b")
+
+
+def message_point_id(channel_id: str, message_id: str) -> str:
+    """Stable Qdrant point ID for a Discord message, so a re-write replaces it."""
+    return str(
+        uuid.uuid5(MESSAGE_POINT_NAMESPACE, f"discord:{channel_id}:{message_id}")
+    )
+
+
+def _delete_other_points(channel_id: str, message_id: str, keep_point_id: str) -> None:
+    """Delete a message's points except `keep_point_id` (older copies of it)."""
+    client = get_qdrant_client()
+    selector = qdrant_models.Filter(
+        must=_filter_by_message(channel_id, message_id).must,
+        must_not=[qdrant_models.HasIdCondition(has_id=[keep_point_id])],
+    )
+    try:
+        client.delete(
+            collection_name=settings.COLLECTION_NAME,
+            points_selector=qdrant_models.FilterSelector(filter=selector),
+        )
+    except Exception as exc:
+        if not _is_missing_collection_exception(exc):
+            raise
+
+
 def update_message_in_store(message: dict, channel_id: str) -> int:
     """
-    Update a message in the vector store:
+    Replace a message's stored content with its current content.
+
+    The new version is written before the old one is removed. If writing fails
+    (embedding API or Qdrant down), the old version stays instead of the message
+    disappearing. A message edited to have no text is deleted.
     """
     message_id = message.get("id", "")
-    delete_message_from_store(channel_id, message_id)
     docs = _docs_from_discord_messages([message], channel_id)
     if not docs:
+        delete_message_from_store(channel_id, message_id)
         return 0
-    return ingest_documents(docs)
+    point_id = message_point_id(channel_id, message_id)
+    count = ingest_documents(docs, filter_duplicates=False, ids=[point_id])
+    _delete_other_points(channel_id, message_id, keep_point_id=point_id)
+    return count
+
+
+# ---------------------------------------------------------------------------
+# Channel sync: the only code that moves the cursor (see module docstring)
+# ---------------------------------------------------------------------------
+
+# Waits between retries when a triggered sync fails; after the last one the sync
+# gives up until the next trigger. The cursor has not moved, so nothing is lost.
+SYNC_RETRY_DELAYS: tuple[float, ...] = (5, 15, 60, 300)
+
+
+@dataclasses.dataclass
+class _ChannelSync:
+    lock: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock)
+    pending: bool = False
+    running: bool = False
+
+
+_channel_syncs: dict[str, _ChannelSync] = {}
+
+
+def _channel_sync(channel_id: str) -> _ChannelSync:
+    if channel_id not in _channel_syncs:
+        _channel_syncs[channel_id] = _ChannelSync()
+    return _channel_syncs[channel_id]
+
+
+def channel_lock(channel_id: str) -> asyncio.Lock:
+    """Lock that serialises all writes for one channel (sync, edits, deletes)."""
+    return _channel_sync(channel_id).lock
+
+
+async def _sync_channel_locked(channel_id: str) -> int:
+    """Ingest every message after the cursor, page by page. Caller holds the lock.
+
+    Returns the number of documents written. Raises on any failure, leaving the
+    cursor at the last page that was fully stored.
+    """
+    cursor = await asyncio.to_thread(get_last_ingested_message_id, channel_id)
+    after = str(cursor) if cursor else "0"
+    total = 0
+    while True:
+        page = await fetch_messages_page(
+            bot_token=settings.DISCORD_BOT_TOKEN,
+            channel_id=channel_id,
+            after=after,
+        )
+        if not page:
+            break
+        if any(snowflake_int(m["id"]) <= snowflake_int(after) for m in page):
+            raise RuntimeError(
+                f"Discord returned messages at or before cursor {after} for channel "
+                f"{channel_id}; refusing to move the cursor"
+            )
+        docs = _docs_from_discord_messages(page, channel_id)
+        if docs:
+            total += await asyncio.to_thread(ingest_documents, docs)
+        newest = str(page[-1]["id"])
+        await asyncio.to_thread(update_last_ingested_message_id, channel_id, newest)
+        logger.debug("[sync] channel=%s cursor %s -> %s", channel_id, after, newest)
+        after = newest
+        if len(page) < PAGE_SIZE:
+            break
+    return total
+
+
+async def sync_channel(channel_id: str) -> int:
+    """Catch a channel up to the newest message, waiting for any running sync."""
+    async with channel_lock(channel_id):
+        return await _sync_channel_locked(channel_id)
+
+
+async def request_sync(channel_id: str) -> None:
+    """Ask for a sync of the channel without waiting for it (for live events).
+
+    Requests that arrive during a sync are merged into one more pass, so a burst
+    of messages costs about two syncs. Failures are retried with backoff.
+    """
+    state = _channel_sync(channel_id)
+    state.pending = True
+    if state.running:
+        return
+    state.running = True
+    failures = 0
+    try:
+        while state.pending:
+            state.pending = False
+            try:
+                async with state.lock:
+                    count = await _sync_channel_locked(channel_id)
+                failures = 0
+                if count:
+                    logger.info(
+                        "[sync] ingested %d doc(s) from channel %s", count, channel_id
+                    )
+            except Exception as exc:
+                if failures >= len(SYNC_RETRY_DELAYS):
+                    logger.error(
+                        "[sync] channel %s still failing after %d retries: %s. "
+                        "Cursor unchanged; the next event or restart will retry.",
+                        channel_id,
+                        failures,
+                        exc,
+                    )
+                    break
+                delay = SYNC_RETRY_DELAYS[failures]
+                failures += 1
+                logger.warning(
+                    "[sync] channel %s failed (%s), retrying in %ss",
+                    channel_id,
+                    exc,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                state.pending = True
+    finally:
+        state.running = False
 
 
 async def ingest_from_discord(limit_per_channel: int = 200) -> dict:
     """
-    Fetch messages from all configured Discord channels and ingest them.
+    Catch every configured channel up from its cursor (or from the start).
     Returns a summary dict with per-channel counts.
     """
     if not settings.DISCORD_BOT_TOKEN:
@@ -376,26 +579,9 @@ async def ingest_from_discord(limit_per_channel: int = 200) -> dict:
 
     for channel_id in settings.discord_channel_id_list:
         try:
-            last_message_id = get_last_ingested_message_id(channel_id)
-            messages = await fetch_channel_messages(
-                bot_token=settings.DISCORD_BOT_TOKEN,
-                channel_id=channel_id,
-                limit=None,
-                after=last_message_id,
-            )
-
-            if not messages:
-                summary[channel_id] = 0
-                continue
-
-            docs = _docs_from_discord_messages(messages, channel_id)
-            count = ingest_documents(docs)
+            count = await sync_channel(channel_id)
             summary[channel_id] = count
             total += count
-
-            if messages:
-                newest_message = messages[-1] if last_message_id else messages[0]
-                update_last_ingested_message_id(channel_id, newest_message["id"])
 
         except DiscordFetchError as exc:
             if exc.status_code == 403:
